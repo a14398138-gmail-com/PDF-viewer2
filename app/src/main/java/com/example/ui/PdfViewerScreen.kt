@@ -20,6 +20,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -95,6 +97,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -112,6 +115,9 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -209,6 +215,8 @@ fun PdfViewerScreen(
     var activeSelectedText by remember { mutableStateOf<String?>(null) }
     var activeSelectedPage by remember { mutableStateOf<Int?>(null) }
     var activeSelectedWordIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    // Selection bounds in window coordinates (anchors the floating action menu).
+    var activeSelectionBounds by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var isShareAppsDrawerVisible by remember { mutableStateOf(false) }
 
     // Reset share apps drawer when selection changes/clears
@@ -380,6 +388,9 @@ fun PdfViewerScreen(
                             activeSelectedWordIndices = wordIndices
                             activeSelectedText = text
                         },
+                        onSelectionBoundsChanged = { bounds ->
+                            if (activeSelectedPage == pageIndex) activeSelectionBounds = bounds
+                        },
                         onPageTextRecognized = { recognizedText ->
                             onPageTextRecognized(pageIndex, recognizedText)
                         },
@@ -389,6 +400,7 @@ fun PdfViewerScreen(
                                 activeSelectedText = null
                                 activeSelectedPage = null
                                 activeSelectedWordIndices = emptySet()
+                                activeSelectionBounds = null
                             } else {
                                 // Toggle immersive mode / controls visibility
                                 onToggleControls()
@@ -607,6 +619,7 @@ fun PdfViewerScreen(
         // Floating Direct Selection Action Bar (Copy / Share / Quick Share Apps / Web Search)
         PdfSelectionActionOverlay(
             selectedText = activeSelectedText,
+            anchorBoundsInWindow = activeSelectionBounds,
             // The ViewModel preloads this list on IO; never query PackageManager
             // synchronously during composition (it janks the frame when hit).
             availableApps = availableShareApps,
@@ -616,10 +629,11 @@ fun PdfViewerScreen(
                 activeSelectedText = null
                 activeSelectedPage = null
                 activeSelectedWordIndices = emptySet()
+                activeSelectionBounds = null
                 isShareAppsDrawerVisible = false
             },
             onSetShareAppsDrawerVisible = { isShareAppsDrawerVisible = it },
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier.fillMaxSize()
         )
 
         // Search Overlay UI (When in-document search is activated)
@@ -961,6 +975,7 @@ fun PdfPageItem(
     searchHighlightIndices: Set<Int> = emptySet(),
     selectedWordIndices: Set<Int>,
     onWordsSelected: (Set<Int>, String) -> Unit,
+    onSelectionBoundsChanged: (androidx.compose.ui.geometry.Rect) -> Unit = {},
     onPageTextRecognized: (PageText) -> Unit,
     onTap: () -> Unit,
     onDoubleTap: () -> Unit = {},
@@ -1004,11 +1019,44 @@ fun PdfPageItem(
     val currentBitmap = pageBitmapState.value
 
     var dragStartWordIndex by remember { mutableStateOf<Int?>(null) }
+    val handleDrag = remember { HandleDragState() }
+
+    // Report the selection's bounds in window coordinates so the action menu
+    // can float right next to it. Re-reported whenever the page moves
+    // (scroll / zoom / pan) and whenever the selection itself changes.
+    val pageCoords = remember { PageCoordsHolder() }
+    val selectionBoundsInPage = remember(selectedWordIndices, words) {
+        val sel = selectedWordIndices.mapNotNull { words.getOrNull(it) }
+        if (sel.isEmpty()) null else androidx.compose.ui.geometry.Rect(
+            sel.minOf { it.relX }, sel.minOf { it.relY },
+            sel.maxOf { it.relX + it.relWidth }, sel.maxOf { it.relY + it.relHeight }
+        )
+    }
+    val latestRelBounds by rememberUpdatedState(selectionBoundsInPage)
+    val latestOnBounds by rememberUpdatedState(onSelectionBoundsChanged)
+    fun reportSelectionBounds() {
+        val rel = latestRelBounds ?: return
+        val c = pageCoords.coords ?: return
+        if (!c.isAttached) return
+        val w = c.size.width.toFloat()
+        val h = c.size.height.toFloat()
+        latestOnBounds(
+            androidx.compose.ui.geometry.Rect(
+                c.localToWindow(Offset(rel.left * w, rel.top * h)),
+                c.localToWindow(Offset(rel.right * w, rel.bottom * h))
+            )
+        )
+    }
+    LaunchedEffect(selectionBoundsInPage) { reportSelectionBounds() }
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatio)
+            .onGloballyPositioned {
+                pageCoords.coords = it
+                reportSelectionBounds()
+            }
             .testTag("pdf_page_$pageIndex"),
         color = if (isDarkMode) Color(0xFF222428) else Color.White
     ) {
@@ -1194,24 +1242,41 @@ fun PdfPageItem(
                 }
             }
 
-            // Helper function to find closest word index given page coordinates
+            // Helper function to find the word under (or nearest to) a page point.
+            // An exact hit wins; otherwise the nearest word centre, with vertical
+            // distance weighted so the pointer stays on its own line. (The old
+            // padded hit-box returned the *first* word within ±2% of the page,
+            // which biased the result one or two characters to the left.)
             fun findClosestWordIndex(relX: Float, relY: Float): Int {
                 if (words.isEmpty()) return 0
-                val hit = words.indexOfFirst { w ->
-                    relX >= (w.relX - 0.02f) && relX <= (w.relX + w.relWidth + 0.02f) &&
-                    relY >= (w.relY - 0.015f) && relY <= (w.relY + w.relHeight + 0.015f)
+                val exact = words.indexOfFirst { w ->
+                    relX >= w.relX && relX <= w.relX + w.relWidth &&
+                        relY >= w.relY && relY <= w.relY + w.relHeight
                 }
-                return if (hit != -1) hit else {
-                    words.indices.minByOrNull { i ->
-                        val w = words[i]
-                        val dy = (w.relY + w.relHeight / 2f) - relY
-                        val dx = (w.relX + w.relWidth / 2f) - relX
-                        (dy * 3f) * (dy * 3f) + dx * dx
-                    } ?: 0
-                }
+                if (exact != -1) return exact
+                return words.indices.minByOrNull { i ->
+                    val w = words[i]
+                    val dy = (w.relY + w.relHeight / 2f) - relY
+                    val dx = when {
+                        relX < w.relX -> w.relX - relX
+                        relX > w.relX + w.relWidth -> relX - (w.relX + w.relWidth)
+                        else -> 0f
+                    }
+                    (dy * 3f) * (dy * 3f) + dx * dx
+                } ?: 0
             }
 
-            // 3. Gesture Layer: Detects single tap, double-tap zoom, and long-press drag word selection
+            val latestSelected by rememberUpdatedState(selectedWordIndices)
+            val latestOnWordsSelected by rememberUpdatedState(onWordsSelected)
+
+            // 3. Gesture Layer: single tap, double-tap zoom, long-press drag word
+            // selection, and dragging the start/end selection handles.
+            //
+            // The handles are handled here, in the page's own (fixed) coordinate
+            // space, inside one gesture loop that is keyed only on the page. They
+            // used to be separate pointerInput boxes keyed on the selection's
+            // min/max index, so every selection change restarted the gesture and
+            // the drag stopped after moving a single character.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1228,28 +1293,30 @@ fun PdfPageItem(
                     .pointerInput(pageIndex, words) {
                         detectDragGesturesAfterLongPress(
                             onDragStart = { startOffset ->
+                                if (handleDrag.active) return@detectDragGesturesAfterLongPress
                                 if (words.isNotEmpty()) {
-                                    val relX = startOffset.x / pageWPx
-                                    val relY = startOffset.y / pageHPx
+                                    val relX = startOffset.x / size.width
+                                    val relY = startOffset.y / size.height
                                     val hitIndex = findClosestWordIndex(relX, relY)
                                     dragStartWordIndex = hitIndex
-                                    val selectedIndices = setOf(hitIndex)
-                                    val text = words[hitIndex].text
-                                    onWordsSelected(selectedIndices, text)
+                                    latestOnWordsSelected(setOf(hitIndex), words[hitIndex].text)
                                 }
                             },
                             onDrag = { change, _ ->
                                 val startIdx = dragStartWordIndex
                                 if (startIdx != null && words.isNotEmpty()) {
-                                    val curRelX = change.position.x / pageWPx
-                                    val curRelY = change.position.y / pageHPx
+                                    change.consume()
+                                    val curRelX = (change.position.x / size.width).coerceIn(0f, 1f)
+                                    val curRelY = (change.position.y / size.height).coerceIn(0f, 1f)
                                     val curIndex = findClosestWordIndex(curRelX, curRelY)
 
-                                    val minIdx = min(startIdx, curIndex)
-                                    val maxIdx = max(startIdx, curIndex)
-                                    val indices = (minIdx..maxIdx).toSet()
-                                    val combinedText = PdfTextExtractor.formatSelectedWords(words, indices)
-                                    onWordsSelected(indices, combinedText)
+                                    val indices = (min(startIdx, curIndex)..max(startIdx, curIndex)).toSet()
+                                    if (indices != latestSelected) {
+                                        latestOnWordsSelected(
+                                            indices,
+                                            PdfTextExtractor.formatSelectedWords(words, indices)
+                                        )
+                                    }
                                 }
                             },
                             onDragEnd = {
@@ -1260,94 +1327,98 @@ fun PdfPageItem(
                             }
                         )
                     }
+                    .pointerInput(pageIndex, words) {
+                        // Last in the chain, so it sees the Main pass first and can
+                        // claim a touch that lands on a handle before the tap /
+                        // long-press detectors or the list scroll get it.
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val sel = latestSelected
+                            if (sel.isEmpty() || words.isEmpty()) return@awaitEachGesture
+                            val w = size.width.toFloat()
+                            val h = size.height.toFloat()
+                            val minIdx = sel.min()
+                            val maxIdx = sel.max()
+                            val first = words.getOrNull(minIdx) ?: return@awaitEachGesture
+                            val last = words.getOrNull(maxIdx) ?: return@awaitEachGesture
+
+                            val startPin = Offset(first.relX * w, first.relY * h)
+                            val endPin = Offset(
+                                (last.relX + last.relWidth) * w,
+                                (last.relY + last.relHeight) * h
+                            )
+                            val touchRadius = 28.dp.toPx()
+                            val dStart = (down.position - startPin).getDistance()
+                            val dEnd = (down.position - endPin).getDistance()
+                            val draggingStart = when {
+                                dStart <= touchRadius && dStart <= dEnd -> true
+                                dEnd <= touchRadius -> false
+                                else -> return@awaitEachGesture
+                            }
+
+                            // The other end stays fixed while this one follows the finger.
+                            val anchorIdx = if (draggingStart) maxIdx else minIdx
+                            val moving = if (draggingStart) first else last
+                            // Keep the finger's offset from the grabbed character's
+                            // centre, so the finger (which sits on the handle, above
+                            // or below the line) does not hit-test the adjacent line.
+                            val movingCenter = Offset(
+                                (moving.relX + moving.relWidth / 2f) * w,
+                                (moving.relY + moving.relHeight / 2f) * h
+                            )
+                            val grab = movingCenter - down.position
+
+                            down.consume()
+                            handleDrag.active = true
+                            var lastMin = minIdx
+                            var lastMax = maxIdx
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    if (change.positionChanged()) {
+                                        change.consume()
+                                        val target = change.position + grab
+                                        val idx = findClosestWordIndex(
+                                            (target.x / w).coerceIn(0f, 1f),
+                                            (target.y / h).coerceIn(0f, 1f)
+                                        )
+                                        val newMin = min(idx, anchorIdx)
+                                        val newMax = max(idx, anchorIdx)
+                                        if (newMin != lastMin || newMax != lastMax) {
+                                            lastMin = newMin
+                                            lastMax = newMax
+                                            val newIndices = (newMin..newMax).toSet()
+                                            latestOnWordsSelected(
+                                                newIndices,
+                                                PdfTextExtractor.formatSelectedWords(words, newIndices)
+                                            )
+                                        }
+                                    }
+                                }
+                            } finally {
+                                handleDrag.active = false
+                            }
+                        }
+                    }
+                    .testTag("pdf_page_gesture_layer_$pageIndex")
             )
-
-            // 4. Interactive Start and End Selection Handles (Allows adjusting selection boundaries anytime after release)
-            if (sortedSelectedWords.isNotEmpty()) {
-                val firstWord = sortedSelectedWords.first()
-                val lastWord = sortedSelectedWords.last()
-
-                val minSelectedIdx = selectedWordIndices.minOrNull() ?: 0
-                val maxSelectedIdx = selectedWordIndices.maxOrNull() ?: 0
-
-                val startPinXPx = firstWord.relX * pageWPx
-                val startPinYPx = firstWord.relY * pageHPx
-                val endPinXPx = (lastWord.relX + lastWord.relWidth) * pageWPx
-                val endPinYPx = (lastWord.relY + lastWord.relHeight) * pageHPx
-
-                val handleTouchSizeDp = 44.dp
-                val handleTouchRadiusPx = with(density) { (handleTouchSizeDp / 2).toPx() }
-
-                // Interactive Start Handle (Drag to adjust starting boundary)
-                Box(
-                    modifier = Modifier
-                        .offset {
-                            IntOffset(
-                                x = (startPinXPx - handleTouchRadiusPx).roundToInt(),
-                                y = (startPinYPx - handleTouchRadiusPx).roundToInt()
-                            )
-                        }
-                        .size(handleTouchSizeDp)
-                        .pointerInput(pageIndex, minSelectedIdx, maxSelectedIdx, words) {
-                            var currentDragStartOffset = Offset.Zero
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    currentDragStartOffset = Offset(startPinXPx, startPinYPx) + offset - Offset(handleTouchRadiusPx, handleTouchRadiusPx)
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    currentDragStartOffset += dragAmount
-                                    val curRelX = (currentDragStartOffset.x / pageWPx).coerceIn(0f, 1f)
-                                    val curRelY = (currentDragStartOffset.y / pageHPx).coerceIn(0f, 1f)
-                                    val newStartIdx = findClosestWordIndex(curRelX, curRelY)
-
-                                    val newMin = min(newStartIdx, maxSelectedIdx)
-                                    val newMax = max(newStartIdx, maxSelectedIdx)
-                                    val newIndices = (newMin..newMax).toSet()
-                                    val text = PdfTextExtractor.formatSelectedWords(words, newIndices)
-                                    onWordsSelected(newIndices, text)
-                                }
-                            )
-                        }
-                        .testTag("selection_start_handle")
-                )
-
-                // Interactive End Handle (Drag to adjust ending boundary)
-                Box(
-                    modifier = Modifier
-                        .offset {
-                            IntOffset(
-                                x = (endPinXPx - handleTouchRadiusPx).roundToInt(),
-                                y = (endPinYPx - handleTouchRadiusPx).roundToInt()
-                            )
-                        }
-                        .size(handleTouchSizeDp)
-                        .pointerInput(pageIndex, minSelectedIdx, maxSelectedIdx, words) {
-                            var currentDragEndOffset = Offset.Zero
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    currentDragEndOffset = Offset(endPinXPx, endPinYPx) + offset - Offset(handleTouchRadiusPx, handleTouchRadiusPx)
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    currentDragEndOffset += dragAmount
-                                    val curRelX = (currentDragEndOffset.x / pageWPx).coerceIn(0f, 1f)
-                                    val curRelY = (currentDragEndOffset.y / pageHPx).coerceIn(0f, 1f)
-                                    val newEndIdx = findClosestWordIndex(curRelX, curRelY)
-
-                                    val newMin = min(minSelectedIdx, newEndIdx)
-                                    val newMax = max(minSelectedIdx, newEndIdx)
-                                    val newIndices = (newMin..newMax).toSet()
-                                    val text = PdfTextExtractor.formatSelectedWords(words, newIndices)
-                                    onWordsSelected(newIndices, text)
-                                }
-                            )
-                        }
-                        .testTag("selection_end_handle")
-                )
-            }
         }
     }
+}
+
+/** Shared between the handle-drag and long-press detectors of one page. */
+private class HandleDragState {
+    var active: Boolean = false
+}
+
+/** Last known layout coordinates of a page, for mapping the selection to window space. */
+private class PageCoordsHolder {
+    var coords: LayoutCoordinates? = null
 }
 
 /** Bridges [android.graphics.Paint] to the pure layout math in [com.example.pdf.TranslatedTextLayout]. */
