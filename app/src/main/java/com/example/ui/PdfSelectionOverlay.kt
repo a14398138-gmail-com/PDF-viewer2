@@ -43,7 +43,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.roundToInt
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -63,8 +72,13 @@ import com.example.util.LastShareAppManager
 import com.example.util.LastSharedApp
 
 /**
- * Encapsulated direct text selection action overlay (Copy, Share, Web Search, and Quick-Share Apps Bar).
- * Positions directly at the bottom center with the quick share apps bar emerging directly over the app icon.
+ * Floating text-selection action menu (Web Search / Copy / Share / quick-share app).
+ *
+ * Placed right next to the selection like the system text toolbar: centred
+ * horizontally on the selection, above it when there is room, otherwise below
+ * it, and always clamped inside the visible area. [anchorBoundsInWindow] is the
+ * selection's bounding box in window coordinates; without it the menu falls
+ * back to the bottom centre of the screen.
  */
 @Composable
 fun PdfSelectionActionOverlay(
@@ -74,17 +88,60 @@ fun PdfSelectionActionOverlay(
     clipboardManager: ClipboardManager,
     onDismissSelection: () -> Unit,
     onSetShareAppsDrawerVisible: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    anchorBoundsInWindow: Rect? = null
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    var containerOrigin by remember { mutableStateOf(Offset.Zero) }
 
+    val safeTopPx = WindowInsets.safeDrawing.getTop(density)
+    val safeBottomPx = WindowInsets.safeDrawing.getBottom(density)
+    val marginPx = with(density) { 8.dp.roundToPx() }
+    // Clearance for the round handles drawn above the first / below the last line.
+    val gapAbovePx = with(density) { 14.dp.roundToPx() }
+    val gapBelowPx = with(density) { 22.dp.roundToPx() }
+    val pillHeightPx = with(density) { 48.dp.roundToPx() }
+
+    Box(
+        modifier = modifier.onGloballyPositioned { containerOrigin = it.localToWindow(Offset.Zero) }
+    ) {
     AnimatedVisibility(
         visible = selectedText != null,
-        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-        modifier = modifier
-            .navigationBarsPadding()
-            .padding(bottom = 28.dp)
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.layout { measurable, constraints ->
+            val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+            val w = constraints.maxWidth
+            val h = constraints.maxHeight
+            val topLimit = (safeTopPx - containerOrigin.y.roundToInt()).coerceAtLeast(0) + marginPx
+            val visibleBottom = h - safeBottomPx - marginPx
+
+            // The column is [optional share drawer] above [pill]; position by the pill.
+            val drawerExtra = placeable.height - pillHeightPx
+            val anchor = anchorBoundsInWindow?.translate(-containerOrigin)
+
+            val (x, y) = if (anchor == null) {
+                (w - placeable.width) / 2 to (visibleBottom - placeable.height - 2 * marginPx)
+            } else {
+                val cx = ((anchor.left + anchor.right) / 2f).roundToInt()
+                val x = (cx - placeable.width / 2)
+                    .coerceIn(marginPx, (w - placeable.width - marginPx).coerceAtLeast(marginPx))
+                val pillTopAbove = anchor.top.roundToInt() - gapAbovePx - pillHeightPx
+                val y = if (pillTopAbove - drawerExtra >= topLimit) {
+                    pillTopAbove - drawerExtra
+                } else {
+                    // Not enough room above: put the pill under the selection
+                    // (the drawer, if open, still grows upwards from it).
+                    anchor.bottom.roundToInt() + gapBelowPx - drawerExtra
+                }
+                x to y.coerceIn(
+                    topLimit,
+                    (visibleBottom - placeable.height).coerceAtLeast(topLimit)
+                )
+            }
+            layout(w, h) { placeable.place(x, y) }
+        }
     ) {
         val selText = selectedText.orEmpty()
         val lastApp = availableApps.firstOrNull()
@@ -137,6 +194,7 @@ fun PdfSelectionActionOverlay(
                 onDismissSelection()
             }
         )
+    }
     }
 }
 
